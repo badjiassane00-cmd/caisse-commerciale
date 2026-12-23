@@ -1,16 +1,19 @@
 import cors from 'cors';
 import express from 'express';
 import { createStore } from './store/memoryStore.js';
-import { requireUser, requireTreasurerForPost } from './middlewares/requireUser.js';
+import { requireUser, requireTreasurerForPost, requireMemberManager } from './middlewares/requireUser.js';
 import { createApiRouter } from './routes/api.js';
+import { createAuthRouter } from './routes/auth.js';
 
 export function createApp() {
   const store = createStore();
   const app = express();
 
-  app.use(cors({ origin: 'http://localhost:5173' }));
+  app.use(cors({ origin: 'http://localhost:5173', credentials: true }));
+  app.use('/api/auth', express.json(), createAuthRouter(store));
   app.use(requireUser(store));
   app.use(requireTreasurerForPost);
+  app.use(requireMemberManager);
   app.use(express.json());
   app.use('/api', createApiRouter(store));
 

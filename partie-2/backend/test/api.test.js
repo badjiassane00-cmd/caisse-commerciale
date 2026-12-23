@@ -1,6 +1,19 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { createApp } from '../app.js';
+import { createStore } from '../store/memoryStore.js';
+import { createCotisation } from '../services/cotisationService.js';
+
+process.env.JWT_SECRET ??= randomBytes(48).toString('hex');
+
+const demoAccounts = {
+  u1: 'mariama.sow@femmes-espoir.demo',
+  u2: 'aminata.fall@femmes-espoir.demo',
+  u3: 'awa.diallo@femmes-espoir.demo',
+  u4: 'fatou.ndiaye@femmes-espoir.demo',
+};
+const demoPassword = 'FemmesEspoir-cours-2026!';
 
 let server;
 let baseUrl;
@@ -21,8 +34,18 @@ afterEach(async () => {
   });
 });
 
+async function loginAs(userId) {
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ identifiant: demoAccounts[userId], motDePasse: demoPassword }),
+  });
+  assert.equal(login.status, 200);
+  return login.headers.get('set-cookie');
+}
+
 async function call(path, { userId = 'u1', method = 'GET', body } = {}) {
-  const headers = { 'x-user-id': userId };
+  const headers = { cookie: (await loginAs(userId)).split(';')[0] };
   if (body !== undefined) headers['content-type'] = 'application/json';
   const response = await fetch(`${baseUrl}${path}`, {
     method,
@@ -38,6 +61,7 @@ function payment(overrides = {}) {
     membreId: 'u3',
     montant: 100,
     referenceRecu: 'TEST-RECEIPT',
+    statutPresence: 'PRESENT',
     ...overrides,
   };
 }
@@ -88,7 +112,10 @@ describe('POST /api/cotisations — autorisations et audit', () => {
     for (const path of ['/api/cotisations/', '/API/cotisations']) {
       const response = await fetch(`${baseUrl}${path}`, {
         method: 'POST',
-        headers: { 'x-user-id': 'u2', 'content-type': 'application/json' },
+        headers: {
+          cookie: (await loginAs('u2')).split(';')[0],
+          'content-type': 'application/json',
+        },
         body: '{ JSON invalide',
       });
       const data = await response.json();
@@ -128,6 +155,9 @@ describe('POST /api/cotisations — autorisations et audit', () => {
       membre: 'Awa Diallo',
       montant: 100,
       referenceRecu: 'AUDIT-ONE',
+      statutPresence: 'PRESENT',
+      forfaitPresence: 100,
+      totalEncaisse: 200,
     });
   });
 
@@ -178,5 +208,133 @@ describe('confidentialité des cotisations pour une membre', () => {
       assert.ok(result.data.every((cotisation) => cotisation.membreId === 'u3'));
       assert.ok(result.data.every((cotisation) => cotisation.membreId !== 'u4'));
     }
+  });
+});
+
+describe('RM-06 — forfaits de présence', () => {
+  it('calcule le forfait séparément de l’épargne et trace le total encaissé', async () => {
+    const created = await call('/api/cotisations', {
+      method: 'POST',
+      body: payment({ montant: 500, referenceRecu: 'PRESENCE-ABSENTE', statutPresence: 'ABSENT' }),
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.montant, 500);
+    assert.equal(created.data.forfaitPresence, 300);
+    assert.equal(created.data.totalEncaisse, 800);
+
+    const summary = await call('/api/summary');
+    assert.equal(summary.data.soldeGlobal, 45_500);
+    assert.equal(summary.data.cumulForfaitsPresence, 800);
+
+    const audit = await getAudit();
+    assert.equal(audit.at(-1).statutPresence, 'ABSENT');
+    assert.equal(audit.at(-1).forfaitPresence, 300);
+    assert.equal(audit.at(-1).totalEncaisse, 800);
+    const store = createStore();
+    createCotisation(store, store.users[0], payment({ referenceRecu: 'FROZEN-AUDIT' }));
+    assert.equal(Object.isFrozen(store.audit.at(-1)), true);
+  });
+
+  it('refuse un statut manquant ou invalide sans ajouter un audit', async () => {
+    const before = (await getAudit()).length;
+    for (const body of [
+      { membreId: 'u3', montant: 100, referenceRecu: 'NO-STATUS' },
+      payment({ statutPresence: 'LATE', referenceRecu: 'BAD-STATUS' }),
+    ]) {
+      assert.equal((await call('/api/cotisations', { method: 'POST', body })).status, 400);
+    }
+    assert.equal((await getAudit()).length, before);
+  });
+});
+
+describe('RM-07 — gestion des membres', () => {
+  it('permet aux gestionnaires de créer un compte sans exposer son mot de passe', async () => {
+    const created = await call('/api/members', {
+      method: 'POST',
+      body: {
+        nom: '  Khady   Ba ', email: 'khady@example.sn', role: 'MEMBRE',
+        motDePasseInitial: 'mot-de-passe-initial',
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.nom, 'Khady Ba');
+    assert.equal(created.data.actif, true);
+    assert.equal('passwordHash' in created.data, false);
+    assert.equal('passwordSalt' in created.data, false);
+
+    const duplicate = await call('/api/members', {
+      method: 'POST',
+      body: {
+        nom: 'khady ba', telephone: '+221770000000', role: 'MEMBRE',
+        motDePasseInitial: 'autre-mot-de-passe',
+      },
+    });
+    assert.equal(duplicate.status, 409);
+  });
+
+  it('réserve création, liste et changement de statut aux gestionnaires', async () => {
+    for (const [path, method, body] of [
+      ['/api/management/members', 'GET'],
+      ['/api/members', 'POST', { nom: 'Test Membre', email: 'test@example.sn', role: 'MEMBRE', motDePasseInitial: '123' }],
+      ['/api/members/u4/status', 'PATCH', { actif: false }],
+    ]) {
+      assert.equal((await call(path, { userId: 'u3', method, body })).status, 403);
+    }
+
+    assert.equal((await call('/api/members/u4', { method: 'DELETE' })).status, 405);
+  });
+
+  it('désactive et réactive une membre, et refuse ses nouvelles cotisations', async () => {
+    const disabled = await call('/api/members/u4/status', { method: 'PATCH', body: { actif: false } });
+    assert.equal(disabled.status, 200);
+    assert.equal(disabled.data.actif, false);
+    assert.equal((await call('/api/cotisations', {
+      method: 'POST',
+      body: payment({ membreId: 'u4', referenceRecu: 'INACTIVE-MEMBER' }),
+    })).status, 400);
+
+    const enabled = await call('/api/members/u4/status', { method: 'PATCH', body: { actif: true } });
+    assert.equal(enabled.status, 200);
+    assert.equal(enabled.data.actif, true);
+  });
+});
+
+describe('RM-08 — authentification par session', () => {
+  it('protège les routes par défaut et renvoie une session HttpOnly sans secrets', async () => {
+    const unauthenticated = await fetch(`${baseUrl}/api/summary`);
+    assert.equal(unauthenticated.status, 401);
+
+    const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifiant: demoAccounts.u1, motDePasse: 'incorrect' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const response = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifiant: demoAccounts.u1, motDePasse: demoPassword }),
+    });
+    assert.equal(response.status, 200);
+    const cookie = response.headers.get('set-cookie');
+    assert.match(cookie, /HttpOnly/i);
+    const data = await response.json();
+    assert.equal(data.utilisateur.role, 'TRESORIERE');
+    assert.equal('passwordHash' in data.utilisateur, false);
+    assert.equal('passwordSalt' in data.utilisateur, false);
+
+    const me = await fetch(`${baseUrl}/api/auth/me`, { headers: { cookie: cookie.split(';')[0] } });
+    assert.equal(me.status, 200);
+  });
+
+  it('logout invalide le cookie côté client', async () => {
+    const cookie = await loginAs('u3');
+    const logout = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { cookie: cookie.split(';')[0] },
+    });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get('set-cookie'), /Max-Age=0/i);
   });
 });

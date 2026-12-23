@@ -17,18 +17,19 @@ export function createCotisation(store, author, payload) {
     return { status: 403, body: { erreur: 'Seule la trésorière peut enregistrer une cotisation.' } };
   }
 
-  const { membreId, montant, referenceRecu, libelle } = payload ?? {};
+  const { membreId, montant, referenceRecu, libelle, statutPresence } = payload ?? {};
   const membre = store.users.find((user) => user.id === membreId);
   const normalizedReference = typeof referenceRecu === 'string'
     ? referenceRecu.trim().toUpperCase()
     : '';
 
-  if (!membre || !Number.isInteger(montant) || montant <= 0 || montant > MAX_AMOUNT
+  if (!membre || membre.actif === false || !Number.isInteger(montant) || montant <= 0 || montant > MAX_AMOUNT
     || !normalizedReference
-    || (libelle !== undefined && typeof libelle !== 'string')) {
+    || (libelle !== undefined && typeof libelle !== 'string')
+    || !['PRESENT', 'ABSENT'].includes(statutPresence)) {
     return {
       status: 400,
-      body: { erreur: 'membreId valide, montant entier entre 1 et 5 000 000, référence de reçu et libellé texte facultatif requis.' },
+      body: { erreur: 'Une membre active, un montant entier entre 1 et 5 000 000, une référence de reçu et un statutPresence PRESENT ou ABSENT sont requis.' },
     };
   }
 
@@ -37,11 +38,16 @@ export function createCotisation(store, author, payload) {
   }
 
   const date = new Date().toISOString();
+  const forfaitPresence = statutPresence === 'PRESENT' ? 100 : 300;
+  const totalEncaisse = montant + forfaitPresence;
   const cotisation = {
     membreId,
     montant,
     referenceRecu: normalizedReference,
     libelle: libelle?.trim() || null,
+    statutPresence,
+    forfaitPresence,
+    totalEncaisse,
     date,
     auteurId: author.id,
   };
@@ -52,6 +58,9 @@ export function createCotisation(store, author, payload) {
     membre: membre.nom,
     montant,
     referenceRecu: normalizedReference,
+    statutPresence,
+    forfaitPresence,
+    totalEncaisse,
   });
 
   // Pas d'opération asynchrone entre la vérification d'unicité et l'insertion.
