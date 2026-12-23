@@ -1,0 +1,45 @@
+import { Router } from 'express';
+import { createCotisation, listCotisations } from '../services/cotisationService.js';
+
+export function createApiRouter(store) {
+  const router = Router();
+
+  router.get('/summary', (req, res) => {
+    const userCotisations = store.cotisations.filter((cotisation) => cotisation.membreId === req.user.id);
+    const soldeGlobal = store.cotisations.reduce((total, cotisation) => total + cotisation.montant, 0);
+    const soldePersonnel = userCotisations.reduce((total, cotisation) => total + cotisation.montant, 0);
+    const membreCount = store.users.length;
+
+    res.json({
+      soldeGlobal,
+      soldePersonnel,
+      nombreCotisations: req.user.role === 'MEMBRE' ? userCotisations.length : store.cotisations.length,
+      nombreMembres: membreCount,
+    });
+  });
+
+  router.get('/members', (req, res) => {
+    const users = req.user.role === 'MEMBRE'
+      ? store.users.filter((user) => user.id === req.user.id)
+      : store.users;
+    res.json(users.map(({ id, nom, role }) => ({ id, nom, role })));
+  });
+
+  router.get('/cotisations', (req, res) => {
+    res.json(listCotisations(store, req.user));
+  });
+
+  router.post('/cotisations', (req, res) => {
+    const result = createCotisation(store, req.user, req.body);
+    res.status(result.status).json(result.body);
+  });
+
+  router.get('/audit', (req, res) => {
+    if (req.user.role === 'MEMBRE') {
+      return res.status(403).json({ erreur: 'Vous n’êtes pas autorisée à consulter l’audit.' });
+    }
+    return res.json(store.audit);
+  });
+
+  return router;
+}
